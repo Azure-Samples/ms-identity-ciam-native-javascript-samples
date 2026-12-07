@@ -12,17 +12,13 @@ import {
     MFAVerificationRequiredStateV2,
     PasswordRequiredStateV2,
 } from "@azure/msal-browser/custom-auth";
-import type { AuthFlowErrorV2, CustomAuthAccountData } from "@azure/msal-browser/custom-auth";
+import type { CustomAuthAccountData } from "@azure/msal-browser/custom-auth";
 import { AuthStepLayout } from "../components/AuthStepLayout";
 import { PasswordForm } from "../components/forms/PasswordForm";
 import { CodeForm } from "../components/forms/CodeForm";
 import { V2AuthMethodFlow } from "./V2AuthMethodFlow";
-import {
-    formatV2ErrorPresentation,
-    getV2ErrorPresentation,
-    getV2FieldErrors,
-    type V2FieldErrors,
-} from "./utils/getV2ErrorMessage";
+import type { V2FieldErrors } from "./utils/getV2ErrorMessage";
+import { handleV2Result, type V2FlowResult, type V2ResultOperation } from "./utils/handleV2Result";
 import type { AuthFlowProps, InitialCredentials } from "../types";
 
 type V2SignInFlowProps = Omit<Extract<AuthFlowProps, { version: "v2"; action: "signIn" }>, "version" | "action">;
@@ -53,11 +49,26 @@ export function V2SignInFlow({
     const [resendCountdown, setResendCountdown] = useState(0);
     const [signInState, setSignInState] = useState<AuthFlowStateBase | null>(null);
 
-    const applyV2Error = useCallback((flowError: AuthFlowErrorV2 | null | undefined) => {
-        const presentation = getV2ErrorPresentation(flowError);
-        setError(formatV2ErrorPresentation(presentation));
-        setFieldErrors(getV2FieldErrors(presentation));
+    const complete = useCallback((state: CompletedStateV2, account?: CustomAuthAccountData) => {
+        setSignInState(state);
+        setCode("");
+        setFieldErrors({});
+        setResendCountdown(0);
+        onCompletedRef.current(account);
     }, []);
+
+    const handleResult = useCallback((result: V2FlowResult, operation?: V2ResultOperation) => {
+        return handleV2Result(result, {
+            flow: "signIn",
+            setState: setSignInState,
+            setError,
+            setFieldErrors,
+            clearInputs: () => setCode(""),
+            startResendCountdown: () => setResendCountdown(30),
+            stopResendCountdown: () => setResendCountdown(0),
+            complete,
+        }, operation);
+    }, [complete]);
 
     useEffect(() => {
         onCompletedRef.current = onCompleted;
@@ -76,19 +87,10 @@ export function V2SignInFlow({
         setResendCountdown(0);
         setLoading(true);
 
-        if (initialResult.isFailed()) {
-            applyV2Error(initialResult.error);
-        } else if (initialResult.isState("passwordRequired")) {
-            setSignInState(initialResult.state);
-        } else if (initialResult.isState("codeRequired")) {
-            setSignInState(initialResult.state);
-        } else if (initialResult.isState("authMethodSelectionRequired")) {
-            setSignInState(initialResult.state);
-        } else {
-            setError("Sign-in returned an unsupported state.");
-        }
-        setLoading(false);
-    }, [applyV2Error, initialResult]);
+        void handleResult(initialResult)
+            .catch((caughtError: unknown) => setError(getThrownErrorMessage(caughtError)))
+            .finally(() => setLoading(false));
+    }, [handleResult, initialResult]);
 
     useEffect(() => {
         if (resendCountdown <= 0) {
@@ -101,14 +103,6 @@ export function V2SignInFlow({
 
         return () => window.clearInterval(timer);
     }, [resendCountdown]);
-
-    const complete = (state: CompletedStateV2, account?: CustomAuthAccountData) => {
-        setSignInState(state);
-        setCode("");
-        setFieldErrors({});
-        setResendCountdown(0);
-        onCompletedRef.current(account);
-    };
 
     const handleCancel = () => {
         setCode("");
@@ -127,22 +121,7 @@ export function V2SignInFlow({
         setLoading(true);
         try {
             const result = await signInState.submitPassword(password);
-            if (result.isFailed()) {
-                applyV2Error(result.error);
-                return;
-            }
-
-            if (result.isState("completed")) {
-                complete(result.state, result.data);
-            } else if (result.isState("authMethodSelectionRequired")) {
-                setSignInState(result.state);
-            } else if (result.isState("authMethodRegistrationRequired")) {
-                setCode("");
-                setResendCountdown(0);
-                setSignInState(result.state);
-            } else {
-                setError("Password submission returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state: signInState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -163,23 +142,7 @@ export function V2SignInFlow({
         try {
             const result = await signInState.submitCode(code);
 
-            if (result.isFailed()) {
-                applyV2Error(result.error);
-                return;
-            }
-
-            if (result.isState("completed")) {
-                complete(result.state, result.data);
-            } else if (result.isState("authMethodSelectionRequired")) {
-                setCode("");
-                setSignInState(result.state);
-            } else if (result.isState("authMethodRegistrationRequired")) {
-                setCode("");
-                setResendCountdown(0);
-                setSignInState(result.state);
-            } else {
-                setError("Code verification returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submitCode", state: signInState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -200,14 +163,7 @@ export function V2SignInFlow({
         try {
             const result = await signInState.resendCode();
 
-            if (result.isFailed()) {
-                applyV2Error(result.error);
-                return;
-            }
-
-            setCode("");
-            setResendCountdown(30);
-            setSignInState(result.state);
+            await handleResult(result, { type: "resend", state: signInState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -236,6 +192,7 @@ export function V2SignInFlow({
     ) {
         content = (
             <V2AuthMethodFlow
+                flow="signIn"
                 state={signInState}
                 onStateChange={setSignInState}
                 onCompleted={complete}

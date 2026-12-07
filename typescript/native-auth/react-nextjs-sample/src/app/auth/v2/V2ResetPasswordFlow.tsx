@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
     AuthFlowStateBase,
@@ -18,7 +18,7 @@ import { AuthStepLayout } from "../components/AuthStepLayout";
 import { PasswordForm } from "../components/forms/PasswordForm";
 import { CodeForm } from "../components/forms/CodeForm";
 import { MethodSelectionForm } from "../components/forms/MethodSelectionForm";
-import { getV2ErrorMessage } from "./utils/getV2ErrorMessage";
+import { handleV2Result, type V2FlowResult, type V2ResultOperation } from "./utils/handleV2Result";
 import { V2AuthMethodFlow } from "./V2AuthMethodFlow";
 import type { AuthFlowProps } from "../types";
 
@@ -53,6 +53,39 @@ export function V2ResetPasswordFlow({
     const [resendCountdown, setResendCountdown] = useState(0);
     const [resetState, setResetState] = useState<AuthFlowStateBase | null>(null);
 
+    const complete = useCallback((state: CompletedStateV2, account?: CustomAuthAccountData) => {
+        setResetState(state);
+        setCode("");
+        setResendCountdown(0);
+        onCompletedRef.current(account);
+    }, []);
+
+    const handleResult = useCallback(async function processResult(
+        result: V2FlowResult,
+        operation?: V2ResultOperation,
+    ): Promise<void> {
+        await handleV2Result(result, {
+            flow: "resetPassword",
+            setState: (state, previousState) => {
+                if (state.stateType === "authMethodSelectionRequired") {
+                    setIsPostResetMfa(
+                        previousState !== undefined && previousState.stateType !== "authMethodSelectionRequired",
+                    );
+                }
+                setResetState(state);
+            },
+            setError,
+            clearInputs: () => setCode(""),
+            startResendCountdown: () => setResendCountdown(30),
+            stopResendCountdown: () => setResendCountdown(0),
+            complete,
+            continueSignIn: async (state) => {
+                setResetState(state);
+                await processResult(await state.signIn(), { type: "submit", state });
+            },
+        }, operation);
+    }, [complete]);
+
     useEffect(() => {
         onCompletedRef.current = onCompleted;
     }, [onCompleted]);
@@ -70,18 +103,10 @@ export function V2ResetPasswordFlow({
         setResendCountdown(0);
         setLoading(true);
 
-        if (initialResult.isFailed()) {
-            setError(getV2ErrorMessage(initialResult.error));
-        } else if (
-            initialResult.isState("authMethodSelectionRequired") ||
-            initialResult.isState("codeRequired")
-        ) {
-            setResetState(initialResult.state);
-        } else {
-            setError("Password reset returned an unsupported state.");
-        }
-        setLoading(false);
-    }, [initialResult]);
+        void handleResult(initialResult)
+            .catch((caughtError: unknown) => setError(getThrownErrorMessage(caughtError)))
+            .finally(() => setLoading(false));
+    }, [handleResult, initialResult]);
 
     useEffect(() => {
         if (resendCountdown <= 0) {
@@ -95,13 +120,6 @@ export function V2ResetPasswordFlow({
         return () => window.clearInterval(timer);
     }, [resendCountdown]);
 
-    const complete = (state: CompletedStateV2, account?: CustomAuthAccountData) => {
-        setResetState(state);
-        setCode("");
-        setResendCountdown(0);
-        onCompletedRef.current(account);
-    };
-
     const handleCancel = () => {
         setCode("");
         onCancel();
@@ -113,13 +131,7 @@ export function V2ResetPasswordFlow({
         setLoading(true);
         try {
             const result = await continuationState.signIn();
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-            } else if (result.isState("completed")) {
-                complete(result.state, result.data);
-            } else {
-                setError("Sign-in after password reset returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state: continuationState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -137,17 +149,7 @@ export function V2ResetPasswordFlow({
         setLoading(true);
         try {
             const result = await resetState.selectAuthMethod(method);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            if (result.isState("codeRequired")) {
-                setCode("");
-                setResetState(result.state);
-            } else {
-                setError("Authentication method selection returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state: resetState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -166,17 +168,7 @@ export function V2ResetPasswordFlow({
         setLoading(true);
         try {
             const result = await resetState.submitCode(code);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            if (result.isState("newPasswordRequired")) {
-                setCode("");
-                setResetState(result.state);
-            } else {
-                setError("Code verification returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submitCode", state: resetState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -195,14 +187,7 @@ export function V2ResetPasswordFlow({
         setResendLoading(true);
         try {
             const result = await resetState.resendCode();
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            setCode("");
-            setResendCountdown(30);
-            setResetState(result.state);
+            await handleResult(result, { type: "resend", state: resetState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -220,24 +205,7 @@ export function V2ResetPasswordFlow({
         setLoading(true);
         try {
             const result = await resetState.submitNewPassword(newPassword);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            if (
-                result.isState("authMethodRegistrationRequired") ||
-                result.isState("authMethodSelectionRequired")
-            ) {
-                setCode("");
-                setResendCountdown(0);
-                setIsPostResetMfa(result.isState("authMethodSelectionRequired"));
-                setResetState(result.state);
-            } else if (result.isState("signInContinuation")) {
-                await continueSignIn(result.state);
-            } else {
-                setError("New password submission returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state: resetState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -305,6 +273,7 @@ export function V2ResetPasswordFlow({
     ) {
         content = (
             <V2AuthMethodFlow
+                flow="resetPassword"
                 state={resetState}
                 onStateChange={setResetState}
                 onCompleted={complete}
