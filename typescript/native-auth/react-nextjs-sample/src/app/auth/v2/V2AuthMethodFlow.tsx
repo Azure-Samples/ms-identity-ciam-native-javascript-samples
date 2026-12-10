@@ -15,9 +15,11 @@ import type { AuthenticationMethodRegistrationV2, CustomAuthAccountData } from "
 import { AuthMethodRegistrationForm } from "../components/forms/AuthMethodRegistrationForm";
 import { CodeForm } from "../components/forms/CodeForm";
 import { MethodSelectionForm } from "../components/forms/MethodSelectionForm";
-import { getV2ErrorMessage } from "./utils/getV2ErrorMessage";
+import type { AuthAction } from "../types";
+import { handleV2Result, type V2FlowResult, type V2ResultOperation } from "./utils/handleV2Result";
 
 interface V2AuthMethodFlowProps {
+    flow: AuthAction;
     state:
         | AuthMethodSelectionRequiredStateV2
         | MFAVerificationRequiredStateV2
@@ -35,6 +37,7 @@ function getThrownErrorMessage(error: unknown): string {
 }
 
 export function V2AuthMethodFlow({
+    flow,
     state,
     onStateChange,
     onCompleted,
@@ -50,6 +53,23 @@ export function V2AuthMethodFlow({
     const [selectedRegistrationMethod, setSelectedRegistrationMethod] =
         useState<AuthenticationMethodRegistrationV2 | null>(null);
     const [registrationContact, setRegistrationContact] = useState("");
+
+    const handleResult = (result: V2FlowResult, operation: V2ResultOperation) => {
+        return handleV2Result(result, {
+            flow,
+            setState: onStateChange,
+            setError,
+            clearInputs: () => setCode(""),
+            clearRegistration: () => {
+                setSelectedRegistrationMethod(null);
+                setRegistrationContact("");
+            },
+            startResendCountdown: () => setResendCountdown(30),
+            stopResendCountdown: () => setResendCountdown(0),
+            complete: onCompleted,
+            continueSignIn: onSignInContinuation,
+        }, operation);
+    };
 
     useEffect(() => {
         onErrorChange(error);
@@ -88,13 +108,7 @@ export function V2AuthMethodFlow({
         setLoading(true);
         try {
             const result = await state.selectAuthMethod(method);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            setCode("");
-            onStateChange(result.state);
+            await handleResult(result, { type: "submit", state });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -116,22 +130,7 @@ export function V2AuthMethodFlow({
         setLoading(true);
         try {
             const result = await state.submitChallenge(code);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            if (result.isState("completed")) {
-                setCode("");
-                setResendCountdown(0);
-                onCompleted(result.state, result.data);
-            } else if (result.isState("signInContinuation") && onSignInContinuation) {
-                setCode("");
-                setResendCountdown(0);
-                await onSignInContinuation(result.state);
-            } else {
-                setError("Code verification returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submitCode", state });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -153,21 +152,7 @@ export function V2AuthMethodFlow({
         setResendLoading(true);
         try {
             const result = await state.resendChallenge();
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-                return;
-            }
-
-            if (
-                result.state instanceof MFAVerificationRequiredStateV2 ||
-                result.state instanceof AuthMethodVerificationRequiredStateV2
-            ) {
-                setCode("");
-                setResendCountdown(30);
-                onStateChange(result.state);
-            } else {
-                setError("Code resend returned an unsupported state.");
-            }
+            await handleResult(result, { type: "resend", state });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -214,17 +199,7 @@ export function V2AuthMethodFlow({
         setLoading(true);
         try {
             const result = await state.selectAuthMethod(method, contact);
-            if (result.isFailed()) {
-                setError(getV2ErrorMessage(result.error));
-            } else if (result.isState("authMethodVerificationRequired")) {
-                setCode("");
-                setResendCountdown(0);
-                setSelectedRegistrationMethod(null);
-                setRegistrationContact("");
-                onStateChange(result.state);
-            } else {
-                setError("Method registration returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {

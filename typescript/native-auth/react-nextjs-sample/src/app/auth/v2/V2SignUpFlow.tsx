@@ -17,9 +17,7 @@ import {
     SignInContinuationStateV2,
 } from "@azure/msal-browser/custom-auth";
 import type {
-    AuthFlowErrorV2,
     CustomAuthAccountData,
-    CustomAuthResultV2,
     UserAccountAttributes,
 } from "@azure/msal-browser/custom-auth";
 import { DynamicAttributesForm } from "../components/forms/DynamicAttributesForm";
@@ -29,12 +27,8 @@ import type { AuthFlowProps, InitialCredentials } from "../types";
 import { PasswordForm } from "../components/forms/PasswordForm";
 import { CodeForm } from "../components/forms/CodeForm";
 import { V2AuthMethodFlow } from "./V2AuthMethodFlow";
-import {
-    formatV2ErrorPresentation,
-    getV2ErrorPresentation,
-    getV2FieldErrors,
-    type V2FieldErrors,
-} from "./utils/getV2ErrorMessage";
+import type { V2FieldErrors } from "./utils/getV2ErrorMessage";
+import { handleV2Result, type V2FlowResult, type V2ResultOperation } from "./utils/handleV2Result";
 
 type V2SignUpFlowProps = Omit<Extract<AuthFlowProps, { version: "v2"; action: "signUp" }>, "version" | "action">;
 type AttributeValues = Record<string, string>;
@@ -66,7 +60,6 @@ function buildAttributes(values: Readonly<AttributeValues>): UserAccountAttribut
 export function startV2SignUp(app: AuthFlowProps["app"], credentials: InitialCredentials) {
     return app.signUpV2({
         username: credentials.username,
-        attributes: {},
     });
 }
 
@@ -83,12 +76,37 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
     const [resendCountdown, setResendCountdown] = useState(0);
     const [signUpState, setSignUpState] = useState<AuthFlowStateBase | null>(null);
 
-    const applyV2Error = useCallback((flowError: AuthFlowErrorV2 | null | undefined) => {
-        const presentation = getV2ErrorPresentation(flowError);
-        setError(formatV2ErrorPresentation(presentation));
-        setFieldErrors(getV2FieldErrors(presentation));
-        return presentation;
+    const complete = useCallback((state: CompletedStateV2, account?: CustomAuthAccountData) => {
+        setSignUpState(state);
+        setCode("");
+        setAttributeValues({});
+        setFieldErrors({});
+        setResendCountdown(0);
+        onCompletedRef.current(account);
     }, []);
+
+    const handleResult = useCallback(async function processResult(
+        result: V2FlowResult,
+        operation?: V2ResultOperation,
+    ): Promise<void> {
+        await handleV2Result(result, {
+            flow: "signUp",
+            setState: setSignUpState,
+            setError,
+            setFieldErrors,
+            clearInputs: () => {
+                setCode("");
+                setAttributeValues({});
+            },
+            startResendCountdown: () => setResendCountdown(30),
+            stopResendCountdown: () => setResendCountdown(0),
+            complete,
+            continueSignIn: async (state) => {
+                setSignUpState(state);
+                await processResult(await state.signIn(), { type: "submit", state });
+            },
+        }, operation);
+    }, [complete]);
 
     useEffect(() => {
         onCompletedRef.current = onCompleted;
@@ -108,20 +126,10 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setResendCountdown(0);
         setLoading(true);
 
-        if (initialResult.isFailed()) {
-            applyV2Error(initialResult.error);
-        } else if (
-            initialResult.isState("codeRequired") ||
-            initialResult.isState("existingAccountCodeRequired") ||
-            initialResult.isState("existingAccountPasswordRequired") ||
-            initialResult.isState("authMethodSelectionRequired")
-        ) {
-            setSignUpState(initialResult.state);
-        } else {
-            setError("Sign-up returned an unsupported state.");
-        }
-        setLoading(false);
-    }, [applyV2Error, initialResult]);
+        void handleResult(initialResult)
+            .catch((caughtError: unknown) => setError(getThrownErrorMessage(caughtError)))
+            .finally(() => setLoading(false));
+    }, [handleResult, initialResult]);
 
     useEffect(() => {
         if (resendCountdown <= 0) {
@@ -134,15 +142,6 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
 
         return () => window.clearInterval(timer);
     }, [resendCountdown]);
-
-    const complete = (state: CompletedStateV2, account?: CustomAuthAccountData) => {
-        setSignUpState(state);
-        setCode("");
-        setAttributeValues({});
-        setFieldErrors({});
-        setResendCountdown(0);
-        onCompletedRef.current(account);
-    };
 
     const handleCancel = () => {
         setCode("");
@@ -158,60 +157,11 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setLoading(true);
         try {
             const result = await continuationState.signIn();
-            if (result.isFailed()) {
-                applyV2Error(result.error);
-            } else if (result.isState("completed")) {
-                complete(result.state, result.data);
-            } else {
-                setError("Sign-in after sign-up returned an unsupported state.");
-            }
+            await handleResult(result, { type: "submit", state: continuationState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
             setLoading(false);
-        }
-    };
-
-    const handleSubmissionResult = async (
-        result: CustomAuthResultV2<AuthFlowStateBase, CustomAuthAccountData | undefined>,
-        unsupportedMessage: string,
-    ) => {
-        if (result.isFailed()) {
-            const presentation = applyV2Error(result.error);
-            if (
-                (signUpState instanceof CodeRequiredStateV2 || signUpState instanceof AttributesRequiredStateV2) &&
-                (presentation.invalidAttributes.length > 0 ||
-                    presentation.requiredAttributes.length > 0 ||
-                    presentation.innerErrorCode === "attributeValidationError")
-            ) {
-                setSignUpState(result.state);
-                setCode("");
-                setResendCountdown(0);
-                setError(`${formatV2ErrorPresentation(presentation)} Restart sign-up to correct the profile attributes.`);
-            }
-            return;
-        }
-
-        if (result.state instanceof CompletedStateV2) {
-            complete(result.state, result.data);
-        } else if (result.state instanceof SignInContinuationStateV2) {
-            setCode("");
-            setAttributeValues({});
-            setResendCountdown(0);
-            await continueSignIn(result.state);
-        } else if (
-            result.state instanceof PasswordRequiredStateV2 ||
-            result.state instanceof AttributesRequiredStateV2 ||
-            result.state instanceof AuthMethodSelectionRequiredStateV2 ||
-            result.state instanceof AuthMethodRegistrationRequiredStateV2
-        ) {
-            setCode("");
-            setAttributeValues({});
-            setFieldErrors({});
-            setResendCountdown(0);
-            setSignUpState(result.state);
-        } else {
-            setError(unsupportedMessage);
         }
     };
 
@@ -230,7 +180,7 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setLoading(true);
         try {
             const result = await signUpState.submitCode(code);
-            await handleSubmissionResult(result, "Code verification returned an unsupported state.");
+            await handleResult(result, { type: "submitCode", state: signUpState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -253,14 +203,7 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setResendLoading(true);
         try {
             const result = await signUpState.resendCode();
-            if (result.isFailed()) {
-                applyV2Error(result.error);
-                return;
-            }
-
-            setCode("");
-            setResendCountdown(30);
-            setSignUpState(result.state);
+            await handleResult(result, { type: "resend", state: signUpState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -280,7 +223,7 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setLoading(true);
         try {
             const result = await signUpState.submitAttributes(buildAttributes(attributeValues));
-            await handleSubmissionResult(result, "Attribute submission returned an unsupported state.");
+            await handleResult(result, { type: "submitAttributes", state: signUpState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -302,7 +245,7 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
         setLoading(true);
         try {
             const result = await signUpState.submitPassword(password);
-            await handleSubmissionResult(result, "Password submission returned an unsupported state.");
+            await handleResult(result, { type: "submit", state: signUpState });
         } catch (caughtError) {
             setError(getThrownErrorMessage(caughtError));
         } finally {
@@ -397,6 +340,7 @@ export function V2SignUpFlow({ initialResult, onCancel, onCompleted }: V2SignUpF
     ) {
         content = (
             <V2AuthMethodFlow
+                flow="signUp"
                 state={signUpState}
                 onStateChange={setSignUpState}
                 onCompleted={complete}
